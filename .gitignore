@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+
+# Local database files
+*.db
+*.sqlite
+campus_cash.db
+
+# User uploaded files and proofs
+uploads/
+
+# Environment variables and sensitive data
+.env
+.env.local
+
+# Operating system / IDE files
+.DS_Store
+.vscode/
+.idea/
