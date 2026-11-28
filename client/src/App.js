@@ -1,0 +1,58 @@
+import { Navigate, Route, Routes } from 'react-router-dom';
+import Layout from './components/Layout';
+import { Button, ErrorState, Loading } from './components/ui';
+import { useAuth } from './context/AuthContext';
+import Login from './pages/Login';
+import Register from './pages/Register';
+import Discover from './pages/student/Discover';
+import Applications from './pages/student/Applications';
+import Submissions from './pages/student/Submissions';
+import Wallet from './pages/student/Wallet';
+import Posts from './pages/college/Posts';
+import PostForm from './pages/college/PostForm';
+import Leads from './pages/college/Leads';
+import Campaigns from './pages/brand/Campaigns';
+import CampaignForm from './pages/brand/CampaignForm';
+import Applicants from './pages/brand/Applicants';
+
+// Only the signed-in role's routes are mounted; the API enforces the same rule.
+const PAGES = {
+  student: [
+    ['', <Discover />], ['applications', <Applications />],
+    ['submissions', <Submissions />], ['wallet', <Wallet />],
+  ],
+  college: [['', <Posts />], ['new', <PostForm />], ['posts/:id/edit', <PostForm />], ['leads', <Leads />]],
+  brand: [['', <Campaigns />], ['new', <CampaignForm />], ['applicants', <Applicants />]],
+};
+
+export default function App() {
+  const { status, user, error, retry, logout } = useAuth();
+
+  if (status === 'loading') return <Loading label="Signing you in" />;
+  if (status === 'error') {
+    return (
+      <ErrorState error={error} onRetry={retry}>
+        <Button variant="secondary" onClick={logout}>Log out</Button>
+      </ErrorState>
+    );
+  }
+  if (!user) {
+    return (
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="/register" element={<Register />} />
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
+    );
+  }
+  return (
+    <Routes>
+      <Route element={<Layout />}>
+        {PAGES[user.role].map(([path, element]) => (
+          <Route key={path} path={`/${user.role}/${path}`} element={element} />
+        ))}
+      </Route>
+      <Route path="*" element={<Navigate to={`/${user.role}`} replace />} />
+    </Routes>
+  );
+}
