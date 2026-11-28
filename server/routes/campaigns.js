@@ -1,0 +1,207 @@
+const router = require('express').Router();
+const db = require('../db');
+const { requireRole } = require('../middleware/auth');
+const v = require('../middleware/validate');
+
+const CONTENT_TYPES = ['Instagram Reel', 'YouTube Short', 'Story', 'UGC Video'];
+const TAGS = ['#Ad', '#PaidPartnership'];
+
+const campaignRules = {
+  title: v.text(150),
+  brief: v.text(2000),
+  content_type: v.oneOf(CONTENT_TYPES),
+  deliverables: v.text(1000),
+  payout: v.int(1, 1_000_000),
+  creator_slots: v.int(1, 1000),
+  min_followers: v.optional(v.int(0, 100_000_000), 0),
+  city: v.optional(v.text(60)),
+  deadline: v.futureDate,
+  disclosure_tag: v.optional(v.oneOf(TAGS), '#Ad'),
+};
+
+const CAMPAIGN_SELECT = `SELECT c.*, b.company_name,
+    (SELECT COUNT(*) FROM campaign_applications a
+     WHERE a.campaign_id = c.id AND a.status IN ('Selected', 'Submitted', 'Approved')) AS slots_filled
+  FROM campaigns c JOIN brand_profiles b ON b.user_id = c.brand_id`;
+
+const withNotice = (campaign) => ({
+  ...campaign,
+  disclosure_notice: `Paid collaboration: your content must clearly display ${campaign.disclosure_tag} (ASCI guidelines).`,
+});
+
+async function findForBrand(tx, applicationId, brandId) {
+  const row = await tx.get(
+    `SELECT a.*, c.title, c.payout, c.deadline, c.creator_slots FROM campaign_applications a
+     JOIN campaigns c ON c.id = a.campaign_id
+     WHERE a.id = ? AND c.brand_id = ?`,
+    [applicationId, brandId],
+  );
+  if (!row) throw new v.HttpError(404, 'Application not found');
+  return row;
+}
+
+const getApplication = (tx, id) => tx.get('SELECT * FROM campaign_applications WHERE id = ?', [id]);
+
+router.get('/', async (req, res) => {
+  const q = v.validate(req.query, {
+    city: v.optional(v.text(60)),
+    content_type: v.optional(v.oneOf(CONTENT_TYPES)),
+    min_payout: v.optional(v.int(0, 1_000_000)),
+    q: v.optional(v.text(100)),
+  });
+  const campaigns = await db.all(
+    `${CAMPAIGN_SELECT}
+     WHERE c.status = 'Open' AND c.deadline >= ?1
+       AND (?2 IS NULL OR c.city IS NULL OR c.city = ?2 COLLATE NOCASE)
+       AND (?3 IS NULL OR c.content_type = ?3)
+       AND (?4 IS NULL OR c.payout >= ?4)
+       AND (?5 IS NULL OR instr(lower(c.title || ' ' || c.brief || ' ' || b.company_name), lower(?5)) > 0)
+     ORDER BY c.deadline, c.id`,
+    [v.today(), q.city, q.content_type, q.min_payout, q.q],
+  );
+  res.json({ campaigns: campaigns.map(withNotice) });
+});
+
+router.get('/mine', requireRole('brand'), async (req, res) => {
+  const campaigns = await db.all(`${CAMPAIGN_SELECT} WHERE c.brand_id = ? ORDER BY c.id DESC`, [req.user.id]);
+  res.json({ campaigns: campaigns.map(withNotice) });
+});
+
+router.get('/applications', requireRole('student', 'brand'), async (req, res) => {
+  const applications = await db.all(
+    `SELECT a.*, c.title AS campaign_title, c.payout, c.deadline, c.disclosure_tag, b.company_name,
+            u.name AS student_name, s.city AS student_city, s.instagram_handle, s.youtube_channel, s.followers_count
+     FROM campaign_applications a
+     JOIN campaigns c ON c.id = a.campaign_id
+     JOIN brand_profiles b ON b.user_id = c.brand_id
+     JOIN student_profiles s ON s.user_id = a.student_id
+     JOIN users u ON u.id = a.student_id
+     WHERE (?1 = 'student' AND a.student_id = ?2) OR (?1 = 'brand' AND c.brand_id = ?2)
+     ORDER BY a.id DESC`,
+    [req.user.role, req.user.id],
+  );
+  res.json({ applications });
+});
+
+router.get('/:id', async (req, res) => {
+  const campaign = await db.get(`${CAMPAIGN_SELECT} WHERE c.id = ?`, [v.parseId(req.params.id)]);
+  if (!campaign) throw new v.HttpError(404, 'Campaign not found');
+  res.json({ campaign: withNotice(campaign) });
+});
+
+router.post('/', requireRole('brand'), async (req, res) => {
+  const data = v.validate(req.body, campaignRules);
+  const { lastID } = await db.run(
+    `INSERT INTO campaigns (brand_id, title, brief, content_type, deliverables, payout, creator_slots,
+       min_followers, city, deadline, disclosure_tag)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [req.user.id, ...Object.keys(campaignRules).map((key) => data[key])],
+  );
+  const campaign = await db.get(`${CAMPAIGN_SELECT} WHERE c.id = ?`, [lastID]);
+  res.status(201).json({ campaign: withNotice(campaign) });
+});
+
+router.post('/:id/apply', requireRole('student'), async (req, res) => {
+  const id = v.parseId(req.params.id);
+  const { pitch } = v.validate(req.body ?? {}, { pitch: v.optional(v.text(500)) });
+
+  const application = await db.transaction(async (tx) => {
+    const campaign = await tx.get(`${CAMPAIGN_SELECT} WHERE c.id = ?`, [id]);
+    if (!campaign) throw new v.HttpError(404, 'Campaign not found');
+    if (campaign.status !== 'Open' || campaign.deadline < v.today()) {
+      throw new v.HttpError(409, 'This campaign is closed');
+    }
+    if (campaign.slots_filled >= campaign.creator_slots) throw new v.HttpError(409, 'All creator slots are filled');
+    const student = await tx.get('SELECT followers_count FROM student_profiles WHERE user_id = ?', [req.user.id]);
+    if (student.followers_count < campaign.min_followers) {
+      throw new v.HttpError(403, `This campaign needs at least ${campaign.min_followers} followers`);
+    }
+    const { lastID } = await tx.run(
+      'INSERT INTO campaign_applications (campaign_id, student_id, pitch) VALUES (?, ?, ?)',
+      [id, req.user.id, pitch],
+    );
+    return getApplication(tx, lastID);
+  });
+  res.status(201).json({ application });
+});
+
+router.post('/applications/:id/submit', requireRole('student'), async (req, res) => {
+  const id = v.parseId(req.params.id);
+  const { content_url: contentUrl } = v.validate(req.body, {
+    content_url: v.url(['https:']),
+    disclosure_confirmed: v.accepted('Confirm that your content shows the paid-collaboration tag'),
+  });
+
+  const application = await db.transaction(async (tx) => {
+    const row = await tx.get(
+      `SELECT a.status, c.deadline FROM campaign_applications a
+       JOIN campaigns c ON c.id = a.campaign_id
+       WHERE a.id = ? AND a.student_id = ?`,
+      [id, req.user.id],
+    );
+    if (!row) throw new v.HttpError(404, 'Application not found');
+    if (row.status !== 'Selected') throw new v.HttpError(409, `Cannot submit content while status is ${row.status}`);
+    if (row.deadline < v.today()) throw new v.HttpError(409, 'The submission deadline has passed');
+    await tx.run(
+      `UPDATE campaign_applications SET status = 'Submitted', content_url = ?, disclosure_confirmed = 1,
+         submitted_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      [contentUrl, id],
+    );
+    return getApplication(tx, id);
+  });
+  res.json({ application });
+});
+
+// Applied -> Selected | Rejected, or Submitted -> Selected (brand requests changes).
+router.patch('/applications/:id/status', requireRole('brand'), async (req, res) => {
+  const id = v.parseId(req.params.id);
+  const { status } = v.validate(req.body, { status: v.oneOf(['Selected', 'Rejected']) });
+
+  const application = await db.transaction(async (tx) => {
+    const row = await findForBrand(tx, id, req.user.id);
+    const requestingChanges = row.status === 'Submitted' && status === 'Selected';
+    if (row.status !== 'Applied' && !requestingChanges) {
+      throw new v.HttpError(409, `Cannot change status from ${row.status} to ${status}`);
+    }
+    if (status === 'Selected' && row.deadline < v.today()) {
+      throw new v.HttpError(409, 'The campaign deadline has passed');
+    }
+    if (row.status === 'Applied' && status === 'Selected') {
+      const { total } = await tx.get(
+        `SELECT COUNT(*) AS total FROM campaign_applications
+         WHERE campaign_id = ? AND status IN ('Selected', 'Submitted', 'Approved')`,
+        [row.campaign_id],
+      );
+      if (total >= row.creator_slots) throw new v.HttpError(409, 'All creator slots are filled');
+    }
+    await tx.run('UPDATE campaign_applications SET status = ? WHERE id = ?', [status, id]);
+    return getApplication(tx, id);
+  });
+  res.json({ application });
+});
+
+router.post('/applications/:id/approve', requireRole('brand'), async (req, res) => {
+  const id = v.parseId(req.params.id);
+
+  // Status change and wallet credit commit together or not at all.
+  const result = await db.transaction(async (tx) => {
+    const row = await findForBrand(tx, id, req.user.id);
+    if (row.status !== 'Submitted') throw new v.HttpError(409, `Cannot approve while status is ${row.status}`);
+    await tx.run(
+      "UPDATE campaign_applications SET status = 'Approved', approved_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [id],
+    );
+    const { lastID } = await tx.run(
+      `INSERT INTO wallet_transactions (student_id, type, amount, description, campaign_application_id)
+       VALUES (?, 'credit', ?, ?, ?)`,
+      [row.student_id, row.payout, `Payout: ${row.title}`, id],
+    );
+    return {
+      application: await getApplication(tx, id),
+      transaction: await tx.get('SELECT * FROM wallet_transactions WHERE id = ?', [lastID]),
+    };
+  });
+  res.json(result);
+});
+
+module.exports = router;
